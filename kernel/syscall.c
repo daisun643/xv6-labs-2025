@@ -140,10 +140,40 @@ syscall(void)
   
   if(num != SYS_interpose &&
    (p->interpose_mask & (1 << num)))
+{
+  int allow = 0;
+
+
+  if(num == SYS_open)
   {
-      p->trapframe->a0 = -1;
-      return;
+    char path[MAXPATH];
+
+    if(argstr(0, path, MAXPATH) >= 0)
+    {
+      if(strncmp(path, p->interpose_path, MAXPATH) == 0)
+        allow = 1;
+    }
   }
+
+
+  if(num == SYS_exec)
+  {
+    char path[MAXPATH];
+
+    if(argstr(0, path, MAXPATH) >= 0)
+    {
+      if(strncmp(path, p->interpose_path, MAXPATH) == 0)
+        allow = 1;
+    }
+  }
+
+
+  if(!allow)
+  {
+    p->trapframe->a0 = -1;
+    return;
+  }
+}
   
   if(num > 0 && num < NELEM(syscalls) && syscalls[num]) {
     // Use num to lookup the system call function for num, call it,

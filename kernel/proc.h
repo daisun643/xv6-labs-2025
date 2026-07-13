@@ -92,6 +92,7 @@ struct proc {
   int xstate;                  // Exit status to be returned to parent's wait
   int pid;                     // Process ID
   uint64 interpose_mask;       // 禁止哪些 syscall
+  char interpose_path[MAXPATH];// interpose 允许的路径
 
   // wait_lock must be held when using this:
   struct proc *parent;         // Parent process
