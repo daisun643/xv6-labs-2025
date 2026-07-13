@@ -1,0 +1,43 @@
+1. Looking at the backtrace output, which function called syscall?
+
+usertrap() called syscall().
+
+
+2. What is the value of p->trapframe->a7 and what does that value represent?
+
+The value of p->trapframe->a7 is 0x7.
+It represents the system call number SYS_exec.
+
+
+3. What was the previous mode that the CPU was in?
+
+The previous mode was user mode.
+
+
+4. Write down the assembly instruction the kernel is panicking at.
+Which register corresponds to the variable num?
+
+The kernel is panicking at the following assembly instruction:
+
+lw a3,0(zero)
+
+The register corresponding to the variable num is a3.
+
+
+5. Why does the kernel crash?
+Is address 0 mapped in the kernel address space?
+Is this confirmed by the value in scause above?
+
+The kernel crashes because it tries to load data from virtual address 0.
+
+Address 0 is not mapped in the kernel address space.
+
+The scause value 0xd confirms that this is a load page fault.
+
+
+6. What is the name of the process that was running when the kernel panicked?
+What is its process id (pid)?
+
+The process name is init.
+
+The process id (pid) is 1.
