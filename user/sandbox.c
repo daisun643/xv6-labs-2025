@@ -9,6 +9,8 @@ void usage(char *s) {
   exit(1);
 }
 
+int interpose(int, char*);
+
 // Sandbox a command by disallowing system calls in mask and
 // system calls that are using path
 int
