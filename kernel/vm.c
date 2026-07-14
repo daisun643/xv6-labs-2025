@@ -80,41 +80,80 @@ kvminithart()
   sfence_vma();
 }
 
-// Return the address of the PTE in page table pagetable
-// that corresponds to virtual address va.  If alloc!=0,
-// create any required page-table pages.
-//
-// The risc-v Sv39 scheme has three levels of page-table
-// pages. A page-table page contains 512 64-bit PTEs.
-// A 64-bit virtual address is split into five fields:
-//   39..63 -- must be zero.
-//   30..38 -- 9 bits of level-2 index.
-//   21..29 -- 9 bits of level-1 index.
-//   12..20 -- 9 bits of level-0 index.
-//    0..11 -- 12 bits of byte offset within the page.
-pte_t *
-walk(pagetable_t pagetable, uint64 va, int alloc)
+// Walk the page table and return the relevant PTE.
+// If a leaf is encountered early, levelp reports its level.
+static pte_t *
+walkpte(pagetable_t pagetable, uint64 va, int alloc, int *levelp)
 {
   if(va >= MAXVA)
     panic("walk");
 
-  for(int level = 2; level > 0; level--) {
+  for(int level = 2; level > 0; level--){
     pte_t *pte = &pagetable[PX(level, va)];
-    if(*pte & PTE_V) {
-      pagetable = (pagetable_t)PTE2PA(*pte);
-#ifdef LAB_PGTBL
-      if(PTE_LEAF(*pte)) {
+
+    if(*pte & PTE_V){
+      // A leaf at level 1 is a 2-MiB superpage.
+      if(PTE_LEAF(*pte)){
+        if(levelp)
+          *levelp = level;
         return pte;
       }
-#endif
+
+      pagetable = (pagetable_t)PTE2PA(*pte);
     } else {
-      if(!alloc || (pagetable = (pde_t*)kalloc()) == 0)
+      if(!alloc ||
+         (pagetable = (pagetable_t)kalloc()) == 0)
         return 0;
+
       memset(pagetable, 0, PGSIZE);
       *pte = PA2PTE(pagetable) | PTE_V;
     }
   }
+
+  if(levelp)
+    *levelp = 0;
+
   return &pagetable[PX(0, va)];
+}
+
+pte_t *
+walk(pagetable_t pagetable, uint64 va, int alloc)
+{
+  return walkpte(pagetable, va, alloc, 0);
+}
+
+// Return the PTE at target_level.
+// target_level == 1 is used for 2-MiB mappings.
+static pte_t *
+walktolevel(pagetable_t pagetable, uint64 va,
+            int alloc, int target_level)
+{
+  if(va >= MAXVA)
+    panic("walktolevel");
+
+  if(target_level < 0 || target_level > 2)
+    panic("walktolevel: level");
+
+  for(int level = 2; level > target_level; level--){
+    pte_t *pte = &pagetable[PX(level, va)];
+
+    if(*pte & PTE_V){
+      // Cannot descend through an existing leaf mapping.
+      if(PTE_LEAF(*pte))
+        return 0;
+
+      pagetable = (pagetable_t)PTE2PA(*pte);
+    } else {
+      if(!alloc ||
+         (pagetable = (pagetable_t)kalloc()) == 0)
+        return 0;
+
+      memset(pagetable, 0, PGSIZE);
+      *pte = PA2PTE(pagetable) | PTE_V;
+    }
+  }
+
+  return &pagetable[PX(target_level, va)];
 }
 
 // Look up a virtual address, return the physical address,
@@ -125,18 +164,28 @@ walkaddr(pagetable_t pagetable, uint64 va)
 {
   pte_t *pte;
   uint64 pa;
+  int level;
 
   if(va >= MAXVA)
     return 0;
 
-  pte = walk(pagetable, va, 0);
+  pte = walkpte(pagetable, va, 0, &level);
   if(pte == 0)
     return 0;
+
   if((*pte & PTE_V) == 0)
     return 0;
+
   if((*pte & PTE_U) == 0)
     return 0;
+
   pa = PTE2PA(*pte);
+
+  // Return the physical base of the 4-KiB page containing va.
+  // For a level-1 leaf, add va's offset inside the 2-MiB page.
+  uint64 leafsize = 1L << PXSHIFT(level);
+  pa += PGROUNDDOWN(va) & (leafsize - 1);
+
   return pa;
 }
 
@@ -244,6 +293,43 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
   return 0;
 }
 
+// Return non-zero if this page-table page has no valid entries.
+static int
+pagetableempty(pagetable_t pagetable)
+{
+  for(int i = 0; i < 512; i++){
+    if(pagetable[i] & PTE_V)
+      return 0;
+  }
+
+  return 1;
+}
+
+static int
+supermappage(pagetable_t pagetable, uint64 va,
+             uint64 pa, int perm)
+{
+  pte_t *pte;
+
+  if((va % SUPERPGSIZE) != 0)
+    panic("supermappage: va");
+
+  if((pa % SUPERPGSIZE) != 0)
+    panic("supermappage: pa");
+
+  pte = walktolevel(pagetable, va, 1, 1);
+  if(pte == 0)
+    return -1;
+
+  if(*pte & PTE_V)
+    panic("supermappage: remap");
+
+  // R/W/X makes this Level-1 PTE a leaf PTE.
+  *pte = PA2PTE(pa) | perm | PTE_V;
+
+  return 0;
+}
+
 // create an empty user page table.
 // returns 0 if out of memory.
 pagetable_t
@@ -257,32 +343,157 @@ uvmcreate()
   return pagetable;
 }
 
+static int
+demotesuperpage(pagetable_t pagetable, uint64 va)
+{
+  pte_t *pte;
+  pte_t oldpte;
+  pagetable_t lower;
+  uint64 oldpa;
+  uint flags;
+  int level;
+  int i;
+
+  pte = walkpte(pagetable, va, 0, &level);
+
+  if(pte == 0 ||
+     (*pte & PTE_V) == 0 ||
+     level != 1 ||
+     !PTE_LEAF(*pte))
+    return -1;
+
+  oldpte = *pte;
+  oldpa = PTE2PA(oldpte);
+  flags = PTE_FLAGS(oldpte);
+
+  // Allocate the new level-0 page table.
+  lower = (pagetable_t)kalloc();
+  if(lower == 0)
+    return -1;
+
+  memset(lower, 0, PGSIZE);
+
+  // Allocate and copy all 512 ordinary pages.
+  for(i = 0; i < 512; i++){
+    char *mem = (char*)kalloc();
+
+    if(mem == 0)
+      goto bad;
+
+    memmove(
+      mem,
+      (void*)(oldpa + (uint64)i * PGSIZE),
+      PGSIZE
+    );
+
+    lower[i] =
+      PA2PTE((uint64)mem) |
+      flags;
+  }
+
+  // The old level-1 leaf now points to a level-0 page table.
+  *pte = PA2PTE((uint64)lower) | PTE_V;
+
+  // The data has been copied into ordinary pages.
+  superfree((void*)oldpa);
+
+  return 0;
+
+bad:
+  // Release ordinary pages allocated before the failure.
+  for(int j = 0; j < i; j++){
+    if(lower[j] & PTE_V)
+      kfree((void*)PTE2PA(lower[j]));
+  }
+
+  kfree((void*)lower);
+  return -1;
+}
+
 // Remove npages of mappings starting from va. va must be
 // page-aligned. It's OK if the mappings don't exist.
 // Optionally free the physical memory.
 void
-uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
+uvmunmap(pagetable_t pagetable, uint64 va,
+         uint64 npages, int do_free)
 {
   uint64 a;
-  pte_t *pte;
-  int sz = PGSIZE;
+  uint64 end;
 
   if((va % PGSIZE) != 0)
     panic("uvmunmap: not aligned");
 
-  for(a = va; a < va + npages*PGSIZE; a += sz){
-    if((pte = walk(pagetable, a, 0)) == 0) // leaf page table entry allocated?
+  a = va;
+  end = va + npages * PGSIZE;
+
+  while(a < end){
+    pte_t *pte;
+    int level;
+
+    pte = walkpte(pagetable, a, 0, &level);
+
+    if(pte == 0 || (*pte & PTE_V) == 0){
+      a += PGSIZE;
       continue;
-    if((*pte & PTE_V) == 0)  // has physical page been allocated?
-      continue;
-    sz = PGSIZE;
-    if(PTE_FLAGS(*pte) == PTE_V)
-      panic("uvmunmap: not a leaf");
-    if(do_free){
-      uint64 pa = PTE2PA(*pte);
-      kfree((void*)pa);
     }
-    *pte = 0;
+
+    if(!PTE_LEAF(*pte))
+      panic("uvmunmap: not a leaf");
+
+    if(level == 1){
+      uint64 superva = SUPERPGROUNDDOWN(a);
+
+      // The removal range contains the complete superpage.
+      if(a == superva && end - a >= SUPERPGSIZE){
+        if(do_free)
+          superfree((void*)PTE2PA(*pte));
+
+        *pte = 0;
+        a += SUPERPGSIZE;
+        continue;
+      }
+
+      // Only part of the superpage is being removed.
+      if(demotesuperpage(pagetable, a) < 0)
+        panic("uvmunmap: demote");
+
+      // Retry the same virtual address. It is now a level-0 mapping.
+      continue;
+    }
+
+    if(level == 0){
+      uint64 pageva = a;
+
+      if(do_free)
+        kfree((void*)PTE2PA(*pte));
+
+      // Remove the level-0 leaf mapping.
+      *pte = 0;
+
+      // Find the level-1 PTE that points to this level-0 table.
+      pte_t *l1pte =
+        walktolevel(pagetable, pageva, 0, 1);
+
+      if(l1pte != 0 &&
+        (*l1pte & PTE_V) &&
+        !PTE_LEAF(*l1pte)){
+
+        pagetable_t lower =
+          (pagetable_t)PTE2PA(*l1pte);
+
+        // If all 512 level-0 entries have now been removed,
+        // free the empty level-0 page table and clear its
+        // parent level-1 PTE.
+        if(pagetableempty(lower)){
+          kfree((void*)lower);
+          *l1pte = 0;
+        }
+      }
+
+      a += PGSIZE;
+      continue;
+    }
+    panic("uvmunmap: unsupported leaf");
   }
 }
 
@@ -290,32 +501,69 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 // Allocate PTEs and physical memory to grow process from oldsz to
 // newsz, which need not be page aligned.  Returns new size or 0 on error.
 uint64
-uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
+uvmalloc(pagetable_t pagetable, uint64 oldsz,
+         uint64 newsz, int xperm)
 {
   char *mem;
   uint64 a;
-  int sz;
+  uint64 allocsz;
+  int mapped;
 
   if(newsz < oldsz)
     return oldsz;
 
   oldsz = PGROUNDUP(oldsz);
-  for(a = oldsz; a < newsz; a += sz){
-    sz = PGSIZE;
-    mem = kalloc();
+
+  for(a = oldsz; a < newsz; a += allocsz){
+    int use_superpage =
+      (a % SUPERPGSIZE) == 0 &&
+      newsz - a >= SUPERPGSIZE;
+
+    if(use_superpage){
+      allocsz = SUPERPGSIZE;
+      mem = (char*)superalloc();
+    } else {
+      allocsz = PGSIZE;
+      mem = (char*)kalloc();
+    }
+
     if(mem == 0){
       uvmdealloc(pagetable, a, oldsz);
       return 0;
     }
+
 #ifndef LAB_SYSCALL
-    memset(mem, 0, sz);
- #endif
-    if(mappages(pagetable, a, sz, (uint64)mem, PTE_R|PTE_U|xperm) != 0){
-      kfree(mem);
+    memset(mem, 0, allocsz);
+#endif
+
+    if(use_superpage){
+      mapped = supermappage(
+        pagetable,
+        a,
+        (uint64)mem,
+        PTE_R | PTE_U | xperm
+      );
+    } else {
+      mapped = mappages(
+        pagetable,
+        a,
+        PGSIZE,
+        (uint64)mem,
+        PTE_R | PTE_U | xperm
+      );
+    }
+
+    if(mapped != 0){
+      if(use_superpage)
+        superfree(mem);
+      else
+        kfree(mem);
+
       uvmdealloc(pagetable, a, oldsz);
       return 0;
     }
   }
+
   return newsz;
 }
 
@@ -378,31 +626,83 @@ int
 uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 {
   pte_t *pte;
-  uint64 pa, i;
+  uint64 pa;
+  uint64 i;
   uint flags;
   char *mem;
-  int szinc = PGSIZE;
+  uint64 szinc;
 
   for(i = 0; i < sz; i += szinc){
-    if((pte = walk(old, i, 0)) == 0)
-      continue;
-    if((*pte & PTE_V) == 0) {
-      continue;
-    }
+    int level;
+
+    // Reset before any possible continue.
     szinc = PGSIZE;
+
+    pte = walkpte(old, i, 0, &level);
+    if(pte == 0)
+      continue;
+
+    if((*pte & PTE_V) == 0)
+      continue;
+
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
-      goto err;
+
+    if(level == 1){
+      if((i % SUPERPGSIZE) != 0)
+        panic("uvmcopy: super alignment");
+
+      if(i + SUPERPGSIZE > sz)
+        panic("uvmcopy: partial superpage");
+
+      szinc = SUPERPGSIZE;
+
+      mem = (char*)superalloc();
+      if(mem == 0){
+        printf("uvmcopy: superalloc failed at va %p\n",
+              (void*)i);
+        goto err;
+      }
+
+      memmove(mem, (void*)pa, SUPERPGSIZE);
+
+      if(supermappage(new, i, (uint64)mem, flags) != 0){
+        printf("uvmcopy: supermappage failed at va %p\n",
+              (void*)i);
+        superfree(mem);
+        goto err;
+      }
+
+      continue;
     }
+
+    if(level == 0){
+      mem = (char*)kalloc();
+      if(mem == 0)
+        goto err;
+
+      memmove(mem, (void*)pa, PGSIZE);
+
+      if(mappages(
+           new,
+           i,
+           PGSIZE,
+           (uint64)mem,
+           flags
+         ) != 0){
+        kfree(mem);
+        goto err;
+      }
+
+      continue;
+    }
+
+    panic("uvmcopy: unsupported leaf");
   }
+
   return 0;
 
- err:
+err:
   uvmunmap(new, 0, i / PGSIZE, 1);
   return -1;
 }

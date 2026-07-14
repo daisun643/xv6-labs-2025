@@ -1,0 +1,27 @@
+1. Page-table entries
+
+The leaf pages at virtual addresses 0x0 and 0x1000 contain the user program's executable code. Their permissions are PTE_V | PTE_R | PTE_X | PTE_U.
+
+The page at 0x2000 contains writable user data, such as global variables and the heap. Its permissions are PTE_V | PTE_R | PTE_W | PTE_U.
+
+The page at 0x3000 is the stack guard page. It is mapped but does not have PTE_U, so user mode cannot access it.
+
+The page at 0x4000 is the user stack. Its permissions are PTE_V | PTE_R | PTE_W | PTE_U.
+
+USYSCALL contains the process PID. It has PTE_V | PTE_R | PTE_U, so user mode can read it but cannot modify it.
+
+TRAPFRAME stores the process's saved user registers during traps. It is readable and writable by the kernel but is not accessible from user mode.
+
+TRAMPOLINE contains the assembly code used to enter and leave the kernel. It is readable and executable but is not accessible from user mode.
+
+2. Other system calls that could be accelerated
+
+uptime() could be accelerated with a shared read-only page. The kernel could update the current tick count in that page, and user programs could read it without executing ecall and entering the kernel. Other read-only values, such as process information that changes infrequently, could be exposed in the same way.
+
+System calls that modify kernel state or perform I/O, such as fork(), read(), write(), open(), and sbrk(), cannot be replaced by simply reading a shared page.
+
+3. vmprint and print_pgtbl
+
+print_pgtbl prints the final leaf PTE for selected virtual addresses. vmprint recursively prints the entire three-level page-table tree, including non-leaf PTEs that point to lower-level page-table pages.
+
+The leaf entries shown by vmprint correspond to the same mappings printed earlier by print_pgtbl. Their virtual addresses, physical addresses, and permission bits describe the same user code, data, guard, stack, USYSCALL, TRAPFRAME, and TRAMPOLINE pages.
