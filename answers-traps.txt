@@ -1,0 +1,34 @@
+1. Integer and pointer arguments are passed in registers a0 through a7.
+   In the call to printf, the format-string pointer is in a0,
+   f(8)+1, which the compiler evaluates to 12, is in a1,
+   and 13 is in a2.
+
+2. There is no actual call to f in main and no actual call to g from f
+   on this optimized build. The compiler inlines the functions and
+   constant-folds f(8)+1 to 12, which appears as an instruction such as
+   "li a1, 12".
+
+3. printf is located at 06f6.
+
+4. The jalr instruction stores the address of the following instruction
+   in ra. If jalr is at address 0x34, ra contains 0x38 immediately after
+   the instruction.
+
+5. The output is:
+
+   He110 World
+
+   57616 is 0xe110. Since RISC-V is little-endian, the integer
+   0x00646c72 is stored in memory as the bytes 0x72, 0x6c, 0x64,
+   and 0x00, which form the string "rld".
+
+6. On a big-endian machine, i should be set to 0x726c6400 so that its
+   bytes in increasing memory-address order are still 72 6c 64 00.
+   The value 57616 does not need to change because endianness does not
+   change its numeric value.
+
+7. The value printed after y= is indeterminate; it is not a specific
+   value. The format string asks printf for a second integer argument,
+   but the caller supplied only one. printf therefore reads an
+   unspecified leftover value from the argument register/save area.
+   This is undefined behavior in C.
