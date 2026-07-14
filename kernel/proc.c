@@ -146,6 +146,11 @@ found:
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
+  p->alarm_interval = 0;
+  p->alarm_ticks = 0;
+  p->alarm_handler = 0;
+  p->alarm_handling = 0;
+  memset(&p->alarm_trapframe, 0, sizeof(p->alarm_trapframe));
   return p;
 }
 
