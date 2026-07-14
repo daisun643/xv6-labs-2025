@@ -142,10 +142,58 @@ walkaddr(pagetable_t pagetable, uint64 va)
 
 
 #if defined(LAB_PGTBL) || defined(SOL_MMAP) || defined(SOL_COW)
-void
-vmprint(pagetable_t pagetable) {
-  // your code here
+
+// Recursively print all valid PTEs in a three-level Sv39 page table.
+//
+// level:
+//   2 = root page table
+//   1 = middle page table
+//   0 = bottom page table
+//
+// va stores the virtual-address prefix determined by upper levels.
+static void
+vmprintwalk(pagetable_t pagetable, int level, uint64 va)
+{
+  // Each page-table page contains 512 PTEs.
+  for(int i = 0; i < 512; i++){
+    pte_t pte = pagetable[i];
+
+    // Ignore invalid PTEs.
+    if((pte & PTE_V) == 0)
+      continue;
+
+    // Add this level's nine-bit index to the virtual address.
+    uint64 pteva = va | ((uint64)i << PXSHIFT(level));
+
+    // Level 2 prints one " ..";
+    // level 1 prints two;
+    // level 0 prints three.
+    for(int depth = 0; depth < 3 - level; depth++)
+      printf(" ..");
+
+    printf("%p: pte %p pa %p\n",
+       (void *)pteva,
+       (void *)pte,
+       (void *)PTE2PA(pte));
+
+    // A non-leaf PTE points to the next-level page-table page.
+    // Do not recurse below level 0.
+    if(level > 0 && !PTE_LEAF(pte)){
+      pagetable_t child =
+        (pagetable_t)PTE2PA(pte);
+
+      vmprintwalk(child, level - 1, pteva);
+    }
+  }
 }
+
+void
+vmprint(pagetable_t pagetable)
+{
+  printf("page table %p\n", pagetable);
+  vmprintwalk(pagetable, 2, 0);
+}
+
 #endif
 
 
