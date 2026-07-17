@@ -311,6 +311,7 @@ sys_open(void)
   int n;
 
   argint(1, &omode);
+
   if((n = argstr(0, path, MAXPATH)) < 0)
     return -1;
 
@@ -327,7 +328,70 @@ sys_open(void)
       end_op();
       return -1;
     }
+
     ilock(ip);
+
+    /*
+     * 普通 open 需要跟随符号链接。
+     * O_NOFOLLOW 则保留当前符号链接 inode。
+     */
+    if((omode & O_NOFOLLOW) == 0){
+      int depth = 0;
+
+      while(ip->type == T_SYMLINK){
+        int nr;
+
+        /*
+         * 防止 a -> b -> a 或 a -> a 等循环。
+         * 最多跟随 10 个符号链接。
+         */
+        if(depth >= 10){
+          iunlockput(ip);
+          end_op();
+          return -1;
+        }
+        depth++;
+
+        /*
+         * sys_symlink() 保存了带 '\0' 的目标路径。
+         */
+        if(ip->size == 0 || ip->size > MAXPATH){
+          iunlockput(ip);
+          end_op();
+          return -1;
+        }
+
+        memset(path, 0, sizeof(path));
+
+        /*
+         * path 是内核缓冲区，所以 user_dst 参数为 0。
+         */
+        nr = readi(ip, 0, (uint64)path, 0, ip->size);
+        if(nr < 0 || (uint)nr != ip->size){
+          iunlockput(ip);
+          end_op();
+          return -1;
+        }
+
+        /*
+         * 即使 inode 内容异常，也确保字符串终止。
+         */
+        path[MAXPATH - 1] = '\0';
+
+        /*
+         * 在查找下一层目标前，必须释放当前 inode。
+         */
+        iunlockput(ip);
+
+        if((ip = namei(path)) == 0){
+          end_op();
+          return -1;
+        }
+
+        ilock(ip);
+      }
+    }
+
     if(ip->type == T_DIR && omode != O_RDONLY){
       iunlockput(ip);
       end_op();
@@ -335,15 +399,21 @@ sys_open(void)
     }
   }
 
-  if(ip->type == T_DEVICE && (ip->major < 0 || ip->major >= NDEV)){
+  /*
+   * 以下继续保留原 sys_open() 代码。
+   */
+  if(ip->type == T_DEVICE &&
+     (ip->major < 0 || ip->major >= NDEV)){
     iunlockput(ip);
     end_op();
     return -1;
   }
 
-  if((f = filealloc()) == 0 || (fd = fdalloc(f)) < 0){
+  if((f = filealloc()) == 0 ||
+     (fd = fdalloc(f)) < 0){
     if(f)
       fileclose(f);
+
     iunlockput(ip);
     end_op();
     return -1;
@@ -356,11 +426,15 @@ sys_open(void)
     f->type = FD_INODE;
     f->off = 0;
   }
+
   f->ip = ip;
   f->readable = !(omode & O_WRONLY);
-  f->writable = (omode & O_WRONLY) || (omode & O_RDWR);
+  f->writable =
+      (omode & O_WRONLY) ||
+      (omode & O_RDWR);
 
-  if((omode & O_TRUNC) && ip->type == T_FILE){
+  if((omode & O_TRUNC) &&
+     ip->type == T_FILE){
     itrunc(ip);
   }
 
@@ -501,5 +575,54 @@ sys_pipe(void)
     fileclose(wf);
     return -1;
   }
+  return 0;
+}
+
+uint64
+sys_symlink(void)
+{
+  char target[MAXPATH];
+  char path[MAXPATH];
+  struct inode *ip;
+  int n;
+
+  /*
+   * 第 0 个参数：目标路径 target
+   * 第 1 个参数：新符号链接路径 path
+   *
+   * argstr 返回字符串长度，不包含末尾的 '\0'。
+   */
+  if((n = argstr(0, target, MAXPATH)) < 0 ||
+     argstr(1, path, MAXPATH) < 0)
+    return -1;
+
+  /*
+   * 将字符串结束符也写入 inode。
+   */
+  n++;
+
+  begin_op();
+
+  /*
+   * create() 成功时返回一个已经加锁的 inode。
+   * target 不需要存在，因此这里不能调用 namei(target)。
+   */
+  if((ip = create(path, T_SYMLINK, 0, 0)) == 0){
+    end_op();
+    return -1;
+  }
+
+  /*
+   * target 在内核缓冲区中，因此 writei 的 user_src 参数为 0。
+   */
+  if(writei(ip, 0, (uint64)target, 0, n) != n){
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+
+  iunlockput(ip);
+  end_op();
+
   return 0;
 }
