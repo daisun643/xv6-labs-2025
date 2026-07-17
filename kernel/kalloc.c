@@ -9,6 +9,7 @@
 #include "riscv.h"
 #include "defs.h"
 
+
 void freerange(void *pa_start, void *pa_end);
 
 extern char end[]; // first address after kernel.
@@ -21,13 +22,17 @@ struct run {
 struct {
   struct spinlock lock;
   struct run *freelist;
-} kmem;
+} kmem[NCPU];
 
 void
 kinit()
 {
-  initlock(&kmem.lock, "kmem");
-  freerange(end, (void*)PHYSTOP);
+  for(int i = 0; i < NCPU; i++){
+    initlock(&kmem[i].lock, "kmem");
+    kmem[i].freelist = 0;
+  }
+
+  freerange(end, (void *)PHYSTOP);
 }
 
 void
@@ -47,36 +52,92 @@ void
 kfree(void *pa)
 {
   struct run *r;
+  int id;
 
-  if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
+  if(((uint64)pa % PGSIZE) != 0 ||
+     (char *)pa < end ||
+     (uint64)pa >= PHYSTOP)
     panic("kfree");
 
-  // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
+  r = (struct run *)pa;
 
-  r = (struct run*)pa;
+  push_off();
+  id = cpuid();
 
-  acquire(&kmem.lock);
-  r->next = kmem.freelist;
-  kmem.freelist = r;
-  release(&kmem.lock);
+  acquire(&kmem[id].lock);
+
+  r->next = kmem[id].freelist;
+  kmem[id].freelist = r;
+
+  release(&kmem[id].lock);
+
+  pop_off();
 }
 
-// Allocate one 4096-byte page of physical memory.
-// Returns a pointer that the kernel can use.
-// Returns 0 if the memory cannot be allocated.
+/*
+ * 当前 CPU 没有空闲页时，从其他 CPU 偷一页。
+ *
+ * 调用时中断已经关闭。
+ * 任意时刻最多持有一把 kmem 锁。
+ */
+static struct run *
+steal_page(int id)
+{
+  struct run *r;
+
+  for(int step = 1; step < NCPU; step++){
+    int donor = (id + step) % NCPU;
+
+    acquire(&kmem[donor].lock);
+
+    r = kmem[donor].freelist;
+    if(r != 0)
+      kmem[donor].freelist = r->next;
+
+    release(&kmem[donor].lock);
+
+    if(r != 0){
+      r->next = 0;
+      return r;
+    }
+  }
+
+  return 0;
+}
+
 void *
 kalloc(void)
 {
   struct run *r;
+  int id;
 
-  acquire(&kmem.lock);
-  r = kmem.freelist;
-  if(r)
-    kmem.freelist = r->next;
-  release(&kmem.lock);
+  push_off();
+  id = cpuid();
 
-  if(r)
-    memset((char*)r, 5, PGSIZE); // fill with junk
-  return (void*)r;
+  /*
+   * 优先从本 CPU 的 freelist 分配。
+   */
+  acquire(&kmem[id].lock);
+
+  r = kmem[id].freelist;
+  if(r != 0)
+    kmem[id].freelist = r->next;
+
+  release(&kmem[id].lock);
+
+  /*
+   * 本地没有页面时，再从其他 CPU 偷一页。
+   */
+  if(r == 0)
+    r = steal_page(id);
+
+  pop_off();
+
+  if(r != 0){
+    r->next = 0;
+    memset((char *)r, 5, PGSIZE);
+  }
+
+  return (void *)r;
 }
