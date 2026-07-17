@@ -18,6 +18,12 @@ static volatile uint32 *regs;
 
 struct spinlock e1000_lock;
 
+static struct spinlock tx_lock;
+static struct spinlock rx_lock;
+
+static char *tx_bufs[TX_RING_SIZE];
+static char *rx_bufs[RX_RING_SIZE];
+
 // called by pci_init().
 // xregs is the memory address at which the
 // e1000's registers are mapped.
@@ -26,6 +32,12 @@ struct spinlock e1000_lock;
 void
 e1000_init(uint32 *xregs)
 {
+  initlock(&tx_lock, "e1000_tx");
+  initlock(&rx_lock, "e1000_rx");
+
+  memset(tx_bufs, 0, sizeof(tx_bufs));
+  memset(rx_bufs, 0, sizeof(rx_bufs));
+
   int i;
 
   initlock(&e1000_lock, "e1000");
@@ -52,10 +64,13 @@ e1000_init(uint32 *xregs)
   
   // [E1000 14.4] Receive initialization
   memset(rx_ring, 0, sizeof(rx_ring));
-  for (i = 0; i < RX_RING_SIZE; i++) {
-    rx_ring[i].addr = (uint64) kalloc();
-    if (!rx_ring[i].addr)
-      panic("e1000");
+  for(int i = 0; i < RX_RING_SIZE; i++){
+    rx_bufs[i] = kalloc();
+    if(rx_bufs[i] == 0)
+      panic("e1000 rx kalloc");
+
+    rx_ring[i].addr = (uint64)rx_bufs[i];
+    rx_ring[i].status = 0;
   }
   regs[E1000_RDBAL] = (uint64) rx_ring;
   if(sizeof(rx_ring) % 128 != 0)
@@ -93,32 +108,119 @@ e1000_init(uint32 *xregs)
 int
 e1000_transmit(char *buf, int len)
 {
-  //
-  // Your code here.
-  //
-  // buf contains an ethernet frame; program it into
-  // the TX descriptor ring so that the e1000 sends it. Stash
-  // a pointer so that it can be freed after send completes.
-  //
-  // return 0 on success.
-  // return -1 on failure (e.g., there is no descriptor available)
-  // so that the caller knows to free buf.
-  //
+  uint32 idx;
+  struct tx_desc *desc;
 
-  
+  acquire(&tx_lock);
+
+  /*
+   * TDT 指向驱动下一次应该填写的描述符。
+   */
+  idx = regs[E1000_TDT];
+  desc = &tx_ring[idx];
+
+  /*
+   * DD 没有设置，表示网卡仍在使用这个描述符。
+   * 发送失败时，buf 仍归调用者所有。
+   */
+  if((desc->status & E1000_TXD_STAT_DD) == 0){
+    release(&tx_lock);
+    return -1;
+  }
+
+  /*
+   * 这个描述符上一次发送的 buffer 已经使用完毕，
+   * 现在才能释放。
+   */
+  if(tx_bufs[idx] != 0){
+    kfree(tx_bufs[idx]);
+    tx_bufs[idx] = 0;
+  }
+
+  /*
+   * 保存新的 buffer，等该描述符下次被复用时释放。
+   */
+  tx_bufs[idx] = buf;
+
+  desc->addr = (uint64)buf;
+  desc->length = len;
+  desc->cso = 0;
+  desc->cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+  desc->status = 0;
+  desc->css = 0;
+  desc->special = 0;
+
+  /*
+   * 确保描述符先写入内存，再通知设备。
+   */
+  __sync_synchronize();
+
+  regs[E1000_TDT] = (idx + 1) % TX_RING_SIZE;
+
+  release(&tx_lock);
   return 0;
 }
 
 static void
 e1000_recv(void)
 {
-  //
-  // Your code here.
-  //
-  // Check for packets that have arrived from the e1000
-  // Create and deliver a buf for each packet (using net_rx()).
-  //
+  for(;;){
+    uint32 idx;
+    struct rx_desc *desc;
+    char *buf;
+    char *newbuf;
+    int len;
 
+    acquire(&rx_lock);
+
+    /*
+     * RDT 指向最后一个已经归还给硬件的描述符，
+     * 因此下一个可能完成的描述符是 RDT + 1。
+     */
+    idx = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+    desc = &rx_ring[idx];
+
+    if((desc->status & E1000_RXD_STAT_DD) == 0){
+      release(&rx_lock);
+      break;
+    }
+
+    buf = rx_bufs[idx];
+    len = desc->length;
+
+    /*
+     * 旧 buffer 即将交给网络栈，必须先准备新 buffer。
+     */
+    newbuf = kalloc();
+    if(newbuf == 0){
+      /*
+       * 不推进 RDT，保留当前数据包。
+       * 实验正常运行时一般不会到这里。
+       */
+      release(&rx_lock);
+      break;
+    }
+
+    rx_bufs[idx] = newbuf;
+    desc->addr = (uint64)newbuf;
+    desc->length = 0;
+    desc->status = 0;
+
+    __sync_synchronize();
+
+    /*
+     * 将这个描述符重新归还给 E1000。
+     */
+    regs[E1000_RDT] = idx;
+
+    release(&rx_lock);
+
+    /*
+     * 不持有 rx_lock 调用 net_rx。
+     * net_rx 处理 ARP 时可能调用 e1000_transmit。
+     */
+    net_rx(buf, len);
+  }
 }
 
 void
