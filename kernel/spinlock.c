@@ -11,6 +11,18 @@
 #ifdef LAB_LOCK
 #define NLOCK 500
 
+/*
+ * rwspinlock state layout:
+ *
+ * bits 0-31   : active readers
+ * bit 32      : active writer
+ * bits 33-63  : waiting writers
+ */
+#define RW_READER_MASK  0xffffffffULL
+#define RW_WRITER_BIT   (1ULL << 32)
+#define RW_WAITER_SHIFT 33
+#define RW_WAITER_ONE   (1ULL << RW_WAITER_SHIFT)
+
 static struct spinlock *locks[NLOCK];
 struct spinlock lock_locks;
 
@@ -124,30 +136,178 @@ release(struct spinlock *lk)
 static void
 read_acquire_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  acquire(&rwlk->l);
+  for(;;){
+    uint64 old;
+    uint64 new;
+
+    old = __atomic_load_n(&rwlk->state,
+                          __ATOMIC_SEQ_CST);
+
+    /*
+     * 当前有活跃写者，读者不能进入。
+     */
+    if(old & RW_WRITER_BIT)
+      continue;
+
+    /*
+     * 只要有等待写者，后来的读者就不能进入。
+     * 这是写者优先规则。
+     */
+    if((old >> RW_WAITER_SHIFT) != 0)
+      continue;
+
+    /*
+     * 防止读者计数溢出。
+     */
+    if((old & RW_READER_MASK) == RW_READER_MASK)
+      panic("read_acquire overflow");
+
+    new = old + 1;
+
+    /*
+     * 只有 state 从读取到 CAS 期间完全没有变化，
+     * 才能成功增加读者数量。
+     *
+     * 如果此时有写者宣布等待，state 会发生变化，
+     * CAS 就会失败，读者重新检查 waiting writers。
+     */
+    if(__atomic_compare_exchange_n(
+          &rwlk->state,
+          &old,
+          new,
+          0,
+          __ATOMIC_SEQ_CST,
+          __ATOMIC_SEQ_CST))
+      return;
+  }
 }
 
 static void
 read_release_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  release(&rwlk->l);
+  for(;;){
+    uint64 old;
+    uint64 new;
+
+    old = __atomic_load_n(&rwlk->state,
+                          __ATOMIC_SEQ_CST);
+
+    /*
+     * 没有读者却释放读锁，属于实现错误。
+     */
+    if((old & RW_READER_MASK) == 0)
+      panic("read_release");
+
+    /*
+     * 正确状态下，读者和活跃写者不能同时存在。
+     */
+    if(old & RW_WRITER_BIT)
+      panic("read_release writer");
+
+    new = old - 1;
+
+    if(__atomic_compare_exchange_n(
+          &rwlk->state,
+          &old,
+          new,
+          0,
+          __ATOMIC_SEQ_CST,
+          __ATOMIC_SEQ_CST))
+      return;
+  }
 }
 
 static void
 write_acquire_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  acquire(&rwlk->l);
+  uint64 old;
+
+  /*
+   * 首先宣布：有一个写者正在等待。
+   *
+   * 这一步完成后，新读者看到 waiting writers > 0，
+   * 将不再允许进入。
+   */
+  old = __atomic_fetch_add(
+          &rwlk->state,
+          RW_WAITER_ONE,
+          __ATOMIC_SEQ_CST);
+
+  /*
+   * bits 33-63 只有 31 位，理论上防止等待写者溢出。
+   */
+  if((old >> RW_WAITER_SHIFT) == 0x7fffffffULL)
+    panic("write_acquire overflow");
+
+  for(;;){
+    uint64 new;
+
+    old = __atomic_load_n(&rwlk->state,
+                          __ATOMIC_SEQ_CST);
+
+    /*
+     * 必须等待：
+     * 1. 没有活跃写者；
+     * 2. 当前读者数量为零。
+     */
+    if(old & RW_WRITER_BIT)
+      continue;
+
+    if((old & RW_READER_MASK) != 0)
+      continue;
+
+    /*
+     * 原子地完成：
+     *
+     * waiting writers 减 1
+     * active writer 设置为 1
+     *
+     * 不能分成两个独立操作。
+     */
+    new = (old - RW_WAITER_ONE) | RW_WRITER_BIT;
+
+    if(__atomic_compare_exchange_n(
+          &rwlk->state,
+          &old,
+          new,
+          0,
+          __ATOMIC_SEQ_CST,
+          __ATOMIC_SEQ_CST))
+      return;
+  }
 }
 
 static void
 write_release_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  release(&rwlk->l);
-}
+  for(;;){
+    uint64 old;
+    uint64 new;
+
+    old = __atomic_load_n(&rwlk->state,
+                          __ATOMIC_SEQ_CST);
+
+    if((old & RW_WRITER_BIT) == 0)
+      panic("write_release");
+
+    /*
+     * 活跃写者存在时不应有任何读者。
+     */
+    if((old & RW_READER_MASK) != 0)
+      panic("write_release readers");
+
+    new = old & ~RW_WRITER_BIT;
+
+    if(__atomic_compare_exchange_n(
+          &rwlk->state,
+          &old,
+          new,
+          0,
+          __ATOMIC_SEQ_CST,
+          __ATOMIC_SEQ_CST))
+      return;
+  }
+} 
 
 void
 read_acquire(struct rwspinlock *rwlk)
@@ -180,8 +340,7 @@ write_release(struct rwspinlock *rwlk)
 void
 initrwlock(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  initlock(&rwlk->l, "rwlk");
+  __atomic_store_n(&rwlk->state, 0, __ATOMIC_SEQ_CST);
 }
 
 // Test rwspinlock implementation.
