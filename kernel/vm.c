@@ -297,29 +297,58 @@ int
 uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 {
   pte_t *pte;
-  uint64 pa, i;
+  uint64 pa;
+  uint64 i;
   uint flags;
-  char *mem;
 
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
-      continue;   // page table entry hasn't been allocated
+      continue;
+
     if((*pte & PTE_V) == 0)
-      continue;   // physical page hasn't been allocated
+      continue;
+
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
-      goto err;
+
+    /*
+     * 只有原本可写的页面才转化为 COW。
+     * 已经是 COW 的页面会保留 PTE_COW。
+     * 真正只读的代码页不会被标记为 COW。
+     */
+    if(flags & PTE_W){
+      *pte = (*pte & ~PTE_W) | PTE_COW;
+      flags = PTE_FLAGS(*pte);
     }
+
+    /*
+     * 子进程映射到同一个物理页。
+     */
+    if(mappages(new, i, PGSIZE, pa, flags) != 0)
+      goto err;
+
+    /*
+     * 新增了一个页表引用。
+     */
+    krefinc((void*)pa);
   }
+
+  /*
+   * 父进程页表的写权限发生了变化，
+   * 清除当前 CPU 中旧的 TLB 项。
+   */
+  sfence_vma();
+
   return 0;
 
- err:
+err:
+  /*
+   * uvmunmap() 最终调用 kfree()，
+   * 这里会把已经增加的引用计数减回来。
+   */
   uvmunmap(new, 0, i / PGSIZE, 1);
+
+  sfence_vma();
   return -1;
 }
 
@@ -336,41 +365,130 @@ uvmclear(pagetable_t pagetable, uint64 va)
   *pte &= ~PTE_U;
 }
 
+static uint64
+cowalloc(pagetable_t pagetable, uint64 va)
+{
+  pte_t *pte;
+  uint64 oldpa;
+  uint64 mem;
+  uint64 flags;
+
+  va = PGROUNDDOWN(va);
+
+  pte = walk(pagetable, va, 0);
+  if(pte == 0)
+    return 0;
+
+  /*
+   * 必须是有效、用户可访问、COW 页面。
+   */
+  if((*pte & PTE_V) == 0)
+    return 0;
+
+  if((*pte & PTE_U) == 0)
+    return 0;
+
+  if((*pte & PTE_COW) == 0)
+    return 0;
+
+  oldpa = PTE2PA(*pte);
+  flags = PTE_FLAGS(*pte);
+
+  mem = (uint64)kalloc();
+  if(mem == 0)
+    return 0;
+
+  /*
+   * 在解除旧页面引用之前先完成复制。
+   */
+  memmove((void*)mem, (void*)oldpa, PGSIZE);
+
+  /*
+   * 新页面恢复写权限，不再是 COW。
+   */
+  flags |= PTE_W;
+  flags &= ~PTE_COW;
+
+  /*
+   * 直接替换当前页表项。
+   */
+  *pte = PA2PTE(mem) | flags;
+
+  sfence_vma();
+
+  /*
+   * 当前进程不再引用旧页面。
+   * 引用计数为零时，kfree 才会真正释放。
+   */
+  kfree((void*)oldpa);
+
+  return mem;
+}
+
 // Copy from kernel to user.
 // Copy len bytes from src to virtual address dstva in a given page table.
 // Return 0 on success, -1 on error.
 int
 copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 {
-  uint64 n, va0, pa0;
+  uint64 n;
+  uint64 va0;
+  uint64 pa0;
   pte_t *pte;
 
   while(len > 0){
     va0 = PGROUNDDOWN(dstva);
+
     if(va0 >= MAXVA)
       return -1;
-  
+
+    /*
+     * 先处理尚未分配的 lazy 页面。
+     */
     pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
+
+    if(pa0 == 0){
+      pa0 = vmfault(pagetable, va0, 0);
+      if(pa0 == 0)
         return -1;
-      }
     }
 
     pte = walk(pagetable, va0, 0);
-    // forbid copyout over read-only user text pages.
+    if(pte == 0)
+      return -1;
+
+    /*
+     * 内核即将写入 COW 页面，主动执行拆分。
+     */
+    if(*pte & PTE_COW){
+      pa0 = cowalloc(pagetable, va0);
+      if(pa0 == 0)
+        return -1;
+
+      pte = walk(pagetable, va0, 0);
+      if(pte == 0)
+        return -1;
+    }
+
+    /*
+     * 真正只读的用户代码页仍然禁止写入。
+     */
     if((*pte & PTE_W) == 0)
       return -1;
-      
+
+    pa0 = PTE2PA(*pte);
+
     n = PGSIZE - (dstva - va0);
     if(n > len)
       n = len;
-    memmove((void *)(pa0 + (dstva - va0)), src, n);
+
+    memmove((void*)(pa0 + (dstva - va0)), src, n);
 
     len -= n;
     src += n;
     dstva = va0 + PGSIZE;
   }
+
   return 0;
 }
 
@@ -453,22 +571,48 @@ uint64
 vmfault(pagetable_t pagetable, uint64 va, int read)
 {
   uint64 mem;
+  pte_t *pte;
   struct proc *p = myproc();
 
-  if (va >= p->sz)
+  if(va >= p->sz)
     return 0;
+
   va = PGROUNDDOWN(va);
-  if(ismapped(pagetable, va)) {
+
+  pte = walk(pagetable, va, 0);
+
+  /*
+   * 页面已经存在。
+   */
+  if(pte != 0 && (*pte & PTE_V)){
+    /*
+     * 只有写异常才能触发 COW 拆分。
+     */
+    if(read == 0 && (*pte & PTE_COW))
+      return cowalloc(pagetable, va);
+
+    /*
+     * 页面已经映射，但不是合法 COW 写异常。
+     * 例如向代码段写数据。
+     */
     return 0;
   }
-  mem = (uint64) kalloc();
+
+  /*
+   * 以下保留原来的 lazy allocation 逻辑。
+   */
+  mem = (uint64)kalloc();
   if(mem == 0)
     return 0;
-  memset((void *) mem, 0, PGSIZE);
-  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
-    kfree((void *)mem);
+
+  memset((void*)mem, 0, PGSIZE);
+
+  if(mappages(pagetable, va, PGSIZE, mem,
+              PTE_W | PTE_U | PTE_R) != 0){
+    kfree((void*)mem);
     return 0;
   }
+
   return mem;
 }
 

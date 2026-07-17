@@ -23,10 +23,24 @@ struct {
   struct run *freelist;
 } kmem;
 
+#define NPAGE ((PHYSTOP - KERNBASE) / PGSIZE)
+
+struct {
+  struct spinlock lock;
+  int count[NPAGE];
+} refs;
+
+static int
+paindex(uint64 pa)
+{
+  return (pa - KERNBASE) / PGSIZE;
+}
+
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  initlock(&refs.lock, "refs");
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -34,9 +48,15 @@ void
 freerange(void *pa_start, void *pa_end)
 {
   char *p;
+
   p = (char*)PGROUNDUP((uint64)pa_start);
-  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE)
+  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE){
+    acquire(&refs.lock);
+    refs.count[paindex((uint64)p)] = 1;
+    release(&refs.lock);
+
     kfree(p);
+  }
 }
 
 // Free the page of physical memory pointed at by pa,
@@ -47,11 +67,29 @@ void
 kfree(void *pa)
 {
   struct run *r;
+  int index;
+  int count;
 
-  if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
+  if(((uint64)pa % PGSIZE) != 0 ||
+     (char*)pa < end ||
+     (uint64)pa >= PHYSTOP)
     panic("kfree");
 
-  // Fill with junk to catch dangling refs.
+  index = paindex((uint64)pa);
+
+  acquire(&refs.lock);
+
+  if(refs.count[index] < 1)
+    panic("kfree ref");
+
+  refs.count[index]--;
+  count = refs.count[index];
+
+  release(&refs.lock);
+
+  if(count > 0)
+    return;
+
   memset(pa, 1, PGSIZE);
 
   r = (struct run*)pa;
@@ -76,7 +114,40 @@ kalloc(void)
     kmem.freelist = r->next;
   release(&kmem.lock);
 
-  if(r)
-    memset((char*)r, 5, PGSIZE); // fill with junk
+  if(r){
+    acquire(&refs.lock);
+
+    if(refs.count[paindex((uint64)r)] != 0)
+      panic("kalloc ref");
+
+    refs.count[paindex((uint64)r)] = 1;
+
+    release(&refs.lock);
+
+    memset((char*)r, 5, PGSIZE);
+  }
+
   return (void*)r;
+}
+
+void
+krefinc(void *pa)
+{
+  int index;
+
+  if(((uint64)pa % PGSIZE) != 0 ||
+     (char*)pa < end ||
+     (uint64)pa >= PHYSTOP)
+    panic("krefinc");
+
+  index = paindex((uint64)pa);
+
+  acquire(&refs.lock);
+
+  if(refs.count[index] < 1)
+    panic("krefinc ref");
+
+  refs.count[index]++;
+
+  release(&refs.lock);
 }
