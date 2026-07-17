@@ -405,37 +405,104 @@ ireclaim(int dev)
 static uint
 bmap(struct inode *ip, uint bn)
 {
-  uint addr, *a;
+  uint addr;
+  uint *a;
   struct buf *bp;
 
+  /*
+   * 第一部分：11 个直接块。
+   */
   if(bn < NDIRECT){
-    if((addr = ip->addrs[bn]) == 0){
-      addr = balloc(ip->dev);
-      if(addr == 0)
-        return 0;
-      ip->addrs[bn] = addr;
-    }
+    if((addr = ip->addrs[bn]) == 0)
+      ip->addrs[bn] = addr = balloc(ip->dev);
+
     return addr;
   }
+
+  /*
+   * 去掉直接块区域后，bn 变成一级间接区域内的索引。
+   */
   bn -= NDIRECT;
 
+  /*
+   * 第二部分：一级间接块。
+   *
+   * ip->addrs[NDIRECT] 指向一个包含 256 个
+   * 数据块地址的磁盘块。
+   */
   if(bn < NINDIRECT){
-    // Load indirect block, allocating if necessary.
-    if((addr = ip->addrs[NDIRECT]) == 0){
-      addr = balloc(ip->dev);
-      if(addr == 0)
-        return 0;
-      ip->addrs[NDIRECT] = addr;
-    }
+    if((addr = ip->addrs[NDIRECT]) == 0)
+      ip->addrs[NDIRECT] = addr = balloc(ip->dev);
+
     bp = bread(ip->dev, addr);
-    a = (uint*)bp->data;
+    a = (uint *)bp->data;
+
     if((addr = a[bn]) == 0){
-      addr = balloc(ip->dev);
-      if(addr){
-        a[bn] = addr;
-        log_write(bp);
-      }
+      a[bn] = addr = balloc(ip->dev);
+      log_write(bp);
     }
+
+    brelse(bp);
+    return addr;
+  }
+
+  /*
+   * 去掉一级间接区域后，bn 变成二级间接区域内的索引。
+   */
+  bn -= NINDIRECT;
+
+  /*
+   * 第三部分：二级间接块。
+   *
+   * ip->addrs[NDIRECT + 1]
+   *   → 二级间接根块
+   *   → 一级间接块
+   *   → 数据块
+   */
+  if(bn < NDINDIRECT){
+    uint first;
+    uint second;
+
+    first = bn / NINDIRECT;
+    second = bn % NINDIRECT;
+
+    /*
+     * 按需分配二级间接根块。
+     */
+    if((addr = ip->addrs[NDIRECT + 1]) == 0)
+      ip->addrs[NDIRECT + 1] = addr = balloc(ip->dev);
+
+    /*
+     * 读取二级间接根块。
+     * 其中每个元素保存一个一级间接块的磁盘块号。
+     */
+    bp = bread(ip->dev, addr);
+    a = (uint *)bp->data;
+
+    /*
+     * 按需分配第 first 个一级间接块。
+     */
+    if((addr = a[first]) == 0){
+      a[first] = addr = balloc(ip->dev);
+      log_write(bp);
+    }
+
+    brelse(bp);
+
+    /*
+     * addr 现在是一级间接块的磁盘块号。
+     */
+    bp = bread(ip->dev, addr);
+    a = (uint *)bp->data;
+
+    /*
+     * 在该一级间接块中查找或分配数据块。
+     */
+    if((addr = a[second]) == 0){
+      a[second] = addr = balloc(ip->dev);
+      log_write(bp);
+    }
+
     brelse(bp);
     return addr;
   }
@@ -448,10 +515,16 @@ bmap(struct inode *ip, uint bn)
 void
 itrunc(struct inode *ip)
 {
-  int i, j;
+  int i;
+  int j;
   struct buf *bp;
+  struct buf *bp2;
   uint *a;
+  uint *a2;
 
+  /*
+   * 释放直接数据块。
+   */
   for(i = 0; i < NDIRECT; i++){
     if(ip->addrs[i]){
       bfree(ip->dev, ip->addrs[i]);
@@ -459,16 +532,71 @@ itrunc(struct inode *ip)
     }
   }
 
+  /*
+   * 释放一级间接块指向的所有数据块，
+   * 然后释放一级间接块本身。
+   */
   if(ip->addrs[NDIRECT]){
     bp = bread(ip->dev, ip->addrs[NDIRECT]);
-    a = (uint*)bp->data;
+    a = (uint *)bp->data;
+
     for(j = 0; j < NINDIRECT; j++){
       if(a[j])
         bfree(ip->dev, a[j]);
     }
+
     brelse(bp);
+
     bfree(ip->dev, ip->addrs[NDIRECT]);
     ip->addrs[NDIRECT] = 0;
+  }
+
+  /*
+   * 释放二级间接结构。
+   */
+  if(ip->addrs[NDIRECT + 1]){
+    /*
+     * 读取二级间接根块。
+     */
+    bp = bread(ip->dev, ip->addrs[NDIRECT + 1]);
+    a = (uint *)bp->data;
+
+    /*
+     * 根块中的每一项都可能指向一个一级间接块。
+     */
+    for(i = 0; i < NINDIRECT; i++){
+      if(a[i] == 0)
+        continue;
+
+      /*
+       * 读取一级间接块。
+       */
+      bp2 = bread(ip->dev, a[i]);
+      a2 = (uint *)bp2->data;
+
+      /*
+       * 释放该一级间接块指向的全部数据块。
+       */
+      for(j = 0; j < NINDIRECT; j++){
+        if(a2[j])
+          bfree(ip->dev, a2[j]);
+      }
+
+      brelse(bp2);
+
+      /*
+       * 释放一级间接块本身。
+       */
+      bfree(ip->dev, a[i]);
+    }
+
+    brelse(bp);
+
+    /*
+     * 最后释放二级间接根块。
+     */
+    bfree(ip->dev, ip->addrs[NDIRECT + 1]);
+    ip->addrs[NDIRECT + 1] = 0;
   }
 
   ip->size = 0;
