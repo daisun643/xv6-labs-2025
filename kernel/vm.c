@@ -4,9 +4,14 @@
 #include "elf.h"
 #include "riscv.h"
 #include "defs.h"
+
 #include "spinlock.h"
-#include "proc.h"
+#include "sleeplock.h"
 #include "fs.h"
+#include "file.h"
+#include "proc.h"
+#include "fcntl.h"
+
 
 /*
  * the kernel's page table.
@@ -445,6 +450,107 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
   }
 }
 
+static uint64
+mmap_fault(struct proc *p, struct vma *v,
+           uint64 faultva, int read)
+{
+  uint64 va = PGROUNDDOWN(faultva);
+  uint64 mem;
+  uint64 rel;
+  int perm;
+  int n;
+
+  /*
+   * read == 1：load fault / copyin
+   * read == 0：store fault / copyout
+   */
+  if(read){
+    if((v->prot & PROT_READ) == 0)
+      return 0;
+  } else {
+    if((v->prot & PROT_WRITE) == 0)
+      return 0;
+  }
+
+  /*
+   * 已映射页面再次 fault，一般表示权限异常。
+   */
+  if(ismapped(p->pagetable, va))
+    return 0;
+
+  mem = (uint64)kalloc();
+  if(mem == 0)
+    return 0;
+
+  /*
+   * 文件最后一页可能不足 4096 字节。
+   */
+  memset((void *)mem, 0, PGSIZE);
+
+  rel = va - v->addr;
+
+  if(rel < v->file_bytes){
+    uint64 remain = v->file_bytes - rel;
+
+    n = PGSIZE;
+    if(remain < PGSIZE)
+      n = remain;
+
+    ilock(v->file->ip);
+
+    int r = readi(v->file->ip,
+                  0,
+                  mem,
+                  v->offset + rel,
+                  n);
+
+    iunlock(v->file->ip);
+
+    if(r < 0){
+      kfree((void *)mem);
+      return 0;
+    }
+  }
+
+  perm = PTE_U;
+
+  if(v->prot & PROT_READ)
+    perm |= PTE_R;
+
+  /*
+   * RISC-V 不支持 W=1、R=0 的有效叶子 PTE，
+   * 所以可写页同时设置可读。
+   */
+  if(v->prot & PROT_WRITE)
+    perm |= PTE_W | PTE_R;
+
+  if(mappages(p->pagetable,
+              va,
+              PGSIZE,
+              mem,
+              perm) != 0){
+    kfree((void *)mem);
+    return 0;
+  }
+
+  return mem;
+}
+
+static struct vma *
+vma_lookup(struct proc *p, uint64 va)
+{
+  for(int i = 0; i < NVMA; i++){
+    struct vma *v = &p->vmas[i];
+
+    if(v->used &&
+       va >= v->addr &&
+       va < v->addr + v->length)
+      return v;
+  }
+
+  return 0;
+}
+
 // allocate and map user memory if process is referencing a page
 // that was lazily allocated in sys_sbrk().
 // returns 0 if va is invalid or already mapped, or if
@@ -455,20 +561,40 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
   uint64 mem;
   struct proc *p = myproc();
 
-  if (va >= p->sz)
+  /*
+   * mmap 区域通常位于 p->sz 之上，
+   * 所以必须先查找 VMA。
+   */
+  struct vma *v = vma_lookup(p, va);
+  if(v != 0)
+    return mmap_fault(p, v, va, read);
+
+  /*
+   * 以下保留原来的 lazy sbrk 处理。
+   */
+  if(va >= p->sz)
     return 0;
+
   va = PGROUNDDOWN(va);
-  if(ismapped(pagetable, va)) {
+
+  if(ismapped(pagetable, va))
     return 0;
-  }
-  mem = (uint64) kalloc();
+
+  mem = (uint64)kalloc();
   if(mem == 0)
     return 0;
-  memset((void *) mem, 0, PGSIZE);
-  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
+
+  memset((void *)mem, 0, PGSIZE);
+
+  if(mappages(pagetable,
+              va,
+              PGSIZE,
+              mem,
+              PTE_W | PTE_U | PTE_R) != 0){
     kfree((void *)mem);
     return 0;
   }
+
   return mem;
 }
 
@@ -483,4 +609,192 @@ ismapped(pagetable_t pagetable, uint64 va)
     return 1;
   }
   return 0;
+}
+
+static int
+vma_writeback(struct vma *v, uint64 va, uint64 pa)
+{
+  uint64 rel;
+  uint64 fileoff;
+  uint64 remain;
+  int total;
+  int n;
+  int max;
+
+  /*
+   * va 是当前页面虚拟地址。
+   * rel 是当前页相对于当前 VMA 起点的偏移。
+   */
+  rel = va - v->addr;
+
+  /*
+   * 当前页已经完全位于文件实际内容之后，
+   * 不应把零填充区域写回并扩展文件。
+   */
+  if(rel >= v->file_bytes)
+    return 0;
+
+  fileoff = v->offset + rel;
+
+  /*
+   * 默认写回一页，但最后一页可能只有部分文件内容。
+   */
+  remain = v->file_bytes - rel;
+  n = PGSIZE;
+
+  if(remain < PGSIZE)
+    n = remain;
+
+  /*
+   * 参考 filewrite()，限制每次日志事务的写入量。
+   *
+   * 一个事务中需要为 inode、bitmap、数据块以及
+   * 可能的间接块保留日志空间。
+   */
+  max = ((MAXOPBLOCKS - 1 - 1 - 2) / 2) * BSIZE;
+
+  total = 0;
+
+  while(total < n){
+    int n1 = n - total;
+
+    if(n1 > max)
+      n1 = max;
+
+    begin_op();
+
+    ilock(v->file->ip);
+
+    int r = writei(v->file->ip,
+                   0,
+                   pa + total,
+                   fileoff + total,
+                   n1);
+
+    iunlock(v->file->ip);
+
+    end_op();
+
+    if(r != n1)
+      return -1;
+
+    total += r;
+  }
+
+  return 0;
+}
+
+int
+vmaunmap(struct proc *p, uint64 addr, uint64 len)
+{
+  struct vma *v = 0;
+  int error = 0;
+
+  if(len == 0)
+    return -1;
+
+  if(addr % PGSIZE)
+    return -1;
+
+  uint64 unmaplen = PGROUNDUP(len);
+  uint64 end = addr + unmaplen;
+
+  if(end < addr)
+    return -1;
+
+  /*
+   * 找到包含整个待解除范围的 VMA。
+   */
+  for(int i = 0; i < NVMA; i++){
+    struct vma *candidate = &p->vmas[i];
+
+    if(candidate->used &&
+       addr >= candidate->addr &&
+       end <= candidate->addr + candidate->length){
+      v = candidate;
+      break;
+    }
+  }
+
+  if(v == 0)
+    return -1;
+
+  uint64 vend = v->addr + v->length;
+
+  /*
+   * 实验保证只删除：
+   * 1. 整个 VMA；
+   * 2. VMA 开头；
+   * 3. VMA 末尾。
+   *
+   * 不会在中间挖洞。
+   */
+  if(addr != v->addr && end != vend)
+    return -1;
+
+  for(uint64 va = addr; va < end; va += PGSIZE){
+    pte_t *pte = walk(p->pagetable, va, 0);
+
+    /*
+     * 页面可能从未被访问，因此没有 PTE。
+     * 这种情况直接跳过。
+     */
+    if(pte == 0 || (*pte & PTE_V) == 0)
+      continue;
+
+    uint64 pa = PTE2PA(*pte);
+
+    /*
+     * 不检查 dirty bit，直接写回所有已加载的
+     * MAP_SHARED 可写页面，实验允许这样做。
+     */
+    if(v->flags == MAP_SHARED){
+      if(vma_writeback(v, va, pa) < 0)
+        error = -1;
+    }
+
+    uvmunmap(p->pagetable, va, 1, 1);
+  }
+
+  /*
+   * 删除整个 VMA。
+   */
+  if(addr == v->addr && end == vend){
+    struct file *f = v->file;
+
+    memset(v, 0, sizeof(*v));
+    fileclose(f);
+
+    return error;
+  }
+
+  /*
+   * 删除 VMA 开头。
+   */
+  if(addr == v->addr){
+    uint64 cut = end - v->addr;
+
+    v->addr = end;
+    v->length -= cut;
+    v->offset += cut;
+
+    if(v->file_bytes > cut)
+      v->file_bytes -= cut;
+    else
+      v->file_bytes = 0;
+
+    return error;
+  }
+
+  /*
+   * 删除 VMA 末尾。
+   */
+  uint64 keep = addr - v->addr;
+
+  v->length = keep;
+
+  if(v->file_bytes > keep)
+    v->file_bytes = keep;
+
+  return error;
 }

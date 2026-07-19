@@ -124,7 +124,7 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
-
+  memset(p->vmas, 0, sizeof(p->vmas));
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
     freeproc(p);
@@ -169,6 +169,7 @@ freeproc(struct proc *p)
   p->killed = 0;
   p->xstate = 0;
   p->state = UNUSED;
+  memset(p->vmas, 0, sizeof(p->vmas));
 }
 
 // Create a user page table for a given process, with no user memory,
@@ -283,6 +284,22 @@ kfork(void)
   for(i = 0; i < NOFILE; i++)
     if(p->ofile[i])
       np->ofile[i] = filedup(p->ofile[i]);
+  /*
+  * 子进程继承父进程的所有 VMA。
+  *
+  * 不需要立即复制 mmap 的物理页。
+  * 子进程第一次访问时会通过 vmfault() 重新加载。
+  */
+  for(i = 0; i < NVMA; i++){
+    if(p->vmas[i].used){
+      np->vmas[i] = p->vmas[i];
+
+      /*
+      * 父子进程分别持有一个文件引用。
+      */
+      np->vmas[i].file = filedup(p->vmas[i].file);
+    }
+  }
   np->cwd = idup(p->cwd);
 
   safestrcpy(np->name, p->name, sizeof(p->name));
@@ -327,7 +344,18 @@ kexit(int status)
 
   if(p == initproc)
     panic("init exiting");
+  /*
+  * 先清理所有 mmap 区域。
+  * vmaunmap() 会写回、释放物理页并 fileclose()。
+  */
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used){
+      uint64 addr = p->vmas[i].addr;
+      uint64 len = p->vmas[i].length;
 
+      vmaunmap(p, addr, len);
+    }
+  }
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){
     if(p->ofile[fd]){

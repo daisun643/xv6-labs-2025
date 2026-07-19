@@ -15,6 +15,9 @@
 #include "sleeplock.h"
 #include "file.h"
 #include "fcntl.h"
+#include "memlayout.h"
+
+#define MMAPBASE 0x40000000L
 
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
@@ -502,4 +505,162 @@ sys_pipe(void)
     return -1;
   }
   return 0;
+}
+
+static uint64
+mmap_find_addr(struct proc *p, uint64 length)
+{
+  uint64 addr = MMAPBASE;
+
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used){
+      uint64 end =
+          PGROUNDUP(p->vmas[i].addr +
+                    p->vmas[i].length);
+
+      if(end > addr)
+        addr = end;
+    }
+  }
+
+  addr = PGROUNDUP(addr);
+
+  if(addr + length < addr)
+    return 0;
+
+  if(addr + length >= TRAPFRAME)
+    return 0;
+
+  return addr;
+}
+
+uint64
+sys_mmap(void)
+{
+  uint64 requested_addr;
+  uint64 len;
+  uint64 offset;
+  int prot;
+  int flags;
+  int fd;
+
+  struct file *f;
+  struct proc *p = myproc();
+  struct vma *slot = 0;
+
+  argaddr(0, &requested_addr);
+  argaddr(1, &len);
+  argint(2, &prot);
+  argint(3, &flags);
+
+  if(argfd(4, &fd, &f) < 0)
+    return -1;
+
+  argaddr(5, &offset);
+
+  if(requested_addr != 0 ||
+     offset != 0 ||
+     len == 0)
+    return -1;
+
+  if(flags != MAP_SHARED &&
+     flags != MAP_PRIVATE)
+    return -1;
+
+  if((prot & (PROT_READ | PROT_WRITE)) == 0)
+    return -1;
+
+  if(prot & ~(PROT_READ | PROT_WRITE))
+    return -1;
+
+  /*
+   * 本实验只映射普通 inode 文件。
+   */
+  if(f->type != FD_INODE)
+    return -1;
+
+  /*
+   * 文件至少必须可读，缺页时才能把内容读进内存。
+   */
+  if(!f->readable)
+    return -1;
+
+  /*
+   * 可写 MAP_SHARED 最终需要写回原文件，
+   * 因此文件描述符本身必须可写。
+   *
+   * MAP_PRIVATE 即使 PROT_WRITE，也不要求文件可写。
+   */
+  if(flags == MAP_SHARED &&
+     (prot & PROT_WRITE) &&
+     !f->writable)
+    return -1;
+
+  for(int i = 0; i < NVMA; i++){
+    if(!p->vmas[i].used){
+      slot = &p->vmas[i];
+      break;
+    }
+  }
+
+  if(slot == 0)
+    return -1;
+
+  uint64 maplen = PGROUNDUP(len);
+  uint64 addr = mmap_find_addr(p, maplen);
+
+  if(addr == 0)
+    return -1;
+
+  slot->addr = addr;
+  slot->length = maplen;
+  slot->prot = prot;
+  slot->flags = flags;
+  slot->offset = offset;
+
+  /*
+  * VMA 独立持有文件引用。
+  * 即使用户随后 close(fd)，映射仍然有效。
+  */
+  slot->file = filedup(f);
+
+  /*
+  * file_bytes 表示映射范围内实际由文件支持的字节数。
+  *
+  * len 是用户请求的映射长度，可能大于文件真实长度，
+  * 因此不能直接写 slot->file_bytes = len。
+  */
+  ilock(f->ip);
+
+  if(offset >= f->ip->size){
+    slot->file_bytes = 0;
+  } else {
+    uint64 available = f->ip->size - offset;
+
+    if(len < available)
+      slot->file_bytes = len;
+    else
+      slot->file_bytes = available;
+  }
+
+  iunlock(f->ip);
+
+  /*
+  * 所有字段设置完毕后，最后再标记为已使用。
+  */
+  slot->used = 1;
+
+  return addr;
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr;
+  uint64 len;
+
+  argaddr(0, &addr);
+  argaddr(1, &len);
+
+  return vmaunmap(myproc(), addr, len);
 }

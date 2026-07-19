@@ -79,6 +79,22 @@ struct trapframe {
   /* 280 */ uint64 t6;
 };
 
+#define NVMA 16
+
+struct vma {
+  int used;
+
+  uint64 addr;        // 映射起始虚拟地址，页对齐
+  uint64 length;      // 页对齐后的映射范围
+  uint64 file_bytes;  // 用户实际请求映射的字节数
+
+  int prot;
+  int flags;
+
+  struct file *file;
+  uint64 offset;
+};
+
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
 // Per-process state
@@ -101,6 +117,7 @@ struct proc {
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process
+  struct vma vmas[NVMA];
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
